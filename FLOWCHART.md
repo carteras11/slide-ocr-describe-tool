@@ -22,7 +22,7 @@ flowchart TD
         ROUTE -- "4+ drawn lines/curves/boxes, OR reader notes (Firefox),<br/>OR fragmented text, OR 3+ images, OR --full-scan" --> FULL
         ROUTE -- "1-2 real images" --> PER["Per-image description<br/>with neighbour slides for context<br/>(if native text < 100 chars)"]
         PER -- "if the slide also qualifies for a scan" --> FULL
-        FULL["Full-slide scan (sees the picture + image descriptions already written)<br/>text items: T = PDF text, A / READER'S NOTE = reader's own notes,<br/>O = OCR line; step markers merged with their labels<br/>prompt: ignore corner logos, may cite I1/I2 + relative positions,<br/>do not repeat image descriptions, notes get their own line<br/>answers DESCRIPTION, TITLE id, ORDER (clusters on one line)"]
+        FULL["Full-slide scan (sees the picture + image descriptions already written)<br/>text items: T = PDF text, A / READER'S NOTE = reader's own notes,<br/>O = OCR line; step markers merged with their labels<br/>prompt: ignore corner logos, may cite I1/I2 + relative positions,<br/>do not repeat image descriptions, notes get their own line<br/>text-only slide: description limited to 2 sentences (kind of slide + what notes refer to)<br/>answers DESCRIPTION, TITLE id, ORDER (clusters on one line)"]
         FULL --> PARSE["Code turns ids into text<br/>title -> heading '## Slide N - title'<br/>notes marked 'Added text'<br/>ids the model forgot -> 'Not placed by the model' at the end"]
         PARSE --> CHK
         PER --> DECO{"--skip-decorative?"}
