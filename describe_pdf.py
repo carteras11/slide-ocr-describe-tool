@@ -706,12 +706,19 @@ def parse_scan(out, items):  # returns (description, layout, title text or None)
     return " ".join(desc.split()), groups, title
 
 
+TEXT_ONLY_RULE = (
+    "This slide has no images and no diagram, only text. Write at most two short sentences: what kind of slide it is "
+    "and, if there are notes (A items, or text in a different colour), which part of the slide each one is about. "
+    "Do NOT summarize, list or restate the text; it is shown in full next to your answer.")
+
+
 def full_scan(llm, d, src, outdir, prev, nxt):
     """Whole-slide pass. The model sees the slide picture and every piece of text as an id'd item, and answers in
     plain text: a description, then the ids in reading order (it never retypes the text, so its output stays short)."""
     items = add_steps(d, slide_items(d))
     real = real_images(d)
     described = [im for im in real if im["vision"].get("description")]
+    textonly = not real and d["connectors"] < MIN_CONNECTORS  # only text (and maybe notes): nothing to describe but the notes
     prompt = (
         "This is a presentation slide. " +
         (f"Red boxes labelled {', '.join(im['id'] for im in real)} were drawn on the picture by a tool to mark the "
@@ -728,13 +735,14 @@ def full_scan(llm, d, src, outdir, prev, nxt):
             "relate to each other and to the text, where they sit, and the slide's overall point (one short sentence if "
             "they already cover everything).\n\n" if described else "") +
         "Answer in plain text (no JSON, no markdown) in exactly this format:\n"
-        "DESCRIPTION\n"
-        "What the slide shows that the text does NOT already say, up to about "
-        f"{FULL_DESC_BYTES // 250} sentences. Be specific: for a chart give the axes and how each series compares "
-        "(what is highest, lowest, where lines cross); for a diagram name its parts, how they connect and which way "
-        "arrows point; say how the images relate to the text. If there are notes (A items, or text in a different "
-        "colour), say which part of the slide each one is about. You may point at a text item by its ID (for example "
-        "'the curve labelled T14') instead of retyping it. " + BASE_RULES + "\n"
+        "DESCRIPTION\n" +
+        (TEXT_ONLY_RULE if textonly else
+         "What the slide shows that the text does NOT already say, up to about "
+         f"{FULL_DESC_BYTES // 250} sentences. Be specific: for a chart give the axes and how each series compares "
+         "(what is highest, lowest, where lines cross); for a diagram name its parts, how they connect and which way "
+         "arrows point; say how the images relate to the text. If there are notes (A items, or text in a different "
+         "colour), say which part of the slide each one is about. You may point at a text item by its ID (for example "
+         "'the curve labelled T14') instead of retyping it. " + BASE_RULES) + "\n"
         "TITLE\n"
         "The ID of the text that is the slide's title (usually the first or largest text at the top; it may be "
         "several words), or none.\n"
