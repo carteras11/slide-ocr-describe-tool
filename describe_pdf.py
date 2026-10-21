@@ -706,6 +706,10 @@ def parse_scan(out, items):  # returns (description, layout, title text or None)
     return " ".join(desc.split()), groups, title
 
 
+TITLE_WORDS = 12        # a title guessed without the model is at most this many words,
+TITLE_TOP = 0.3         # starts in the top share of the page,
+TITLE_SIZE = 1.15       # and is set at least this much larger than the body text
+
 TEXT_ONLY_RULE = (
     "This slide has no images and no diagram, only text. Write at most two short sentences: what kind of slide it is "
     "and, if there are notes (A items, or text in a different colour), which part of the slide each one is about. "
@@ -768,6 +772,24 @@ def full_scan(llm, d, src, outdir, prev, nxt):
 def is_small(d, im):
     x0, y0, x1, y1 = im["bbox"]
     return (x1 - x0) < SMALL_IMAGE * d["width"] and (y1 - y0) < SMALL_IMAGE * d["height"]
+
+
+def guess_title(d):
+    """Title for a slide that was not scanned: the first text block when it is short, near the top and set larger
+    than the body text. Returns the block or None."""
+    sizes = sorted(l["size"] for b in d["text"] for l in b["lines"] for _ in range(max(1, len(l["text"]) // 10)))
+    if not sizes:
+        return None
+    body = sizes[len(sizes) // 2]
+    for b in d["text"]:
+        text = " ".join(b["text"].split())
+        if not re.search(r"[A-Za-z]{3}", text):
+            continue  # a page number or stray mark: look at the next block
+        size = max(l["size"] for l in b["lines"])
+        if len(text.split()) <= TITLE_WORDS and b["bbox"][1] < TITLE_TOP * d["height"] and size >= TITLE_SIZE * body:
+            return b
+        return None  # the first real text is not a title
+    return None
 
 
 def describe_page(llm, d, src, outdir, prev, nxt, full_all):
@@ -1084,6 +1106,8 @@ def write_report(pages, path, pdfname, model):
         else:
             L += ["### Text", ""]
             for b in d["text"]:
+                if b["id"] == d.get("slide", {}).get("title_id"):
+                    continue  # the title is in the heading
                 L.append(f"- {flat(b['text'])}")
                 L += [f"  - **Added text: {flat(t)}**" for t in by_text.get(b["id"], [])]
         L += [f"- **Added text: {flat(t)}**" for t in loose]
@@ -1249,6 +1273,10 @@ def process(a, src):
                     log(f"  !! slide {d['page']} failed ({e}); skipping it, continuing with the next slide")
                     failed.append(d["page"])
                     continue
+            if not d.get("layout"):  # not scanned: the model gave no title, so guess one from the text
+                tb = guess_title(d)
+                if tb:
+                    d["slide"] = dict(d.get("slide") or {}, title=shorten(" ".join(tb["text"].split()), 90), title_id=tb["id"])
             real = real_images(d)
             done.append(d)  # only reached when the whole slide finished
             if real:
