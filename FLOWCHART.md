@@ -18,14 +18,18 @@ flowchart TD
         NOLLM -- yes --> LAYER
         NOLLM -- no --> ROUTE{"Route page"}
 
-        ROUTE -- "no images, no --full-scan" --> SKIP["Skip model"]
-        ROUTE -- "--full-scan, or diagram / fragmented text" --> FULL["Full-slide scan<br/>labelled render + text items (T/A/O ids)<br/>model told to ignore corner logos<br/>-> DESCRIPTION + ORDER"]
-        ROUTE -- "1-3 images" --> PER["Per-image description<br/>with neighbour slides for context<br/>(if native text < 100 chars)"]
+        ROUTE -- "plain text slide: no images, under 4 lines/boxes,<br/>no reader notes, text not fragmented" --> SKIP["Skip model"]
+        ROUTE -- "4+ drawn lines/curves/boxes, OR reader notes (Firefox),<br/>OR fragmented text, OR 3+ images, OR --full-scan" --> FULL
+        ROUTE -- "1-2 real images" --> PER["Per-image description<br/>with neighbour slides for context<br/>(if native text < 100 chars)"]
+        PER -- "if the slide also qualifies for a scan" --> FULL
+        FULL["Full-slide scan (sees the picture + image descriptions already written)<br/>text items: T = PDF text, A / READER'S NOTE = reader's own notes,<br/>O = OCR line; step markers merged with their labels<br/>prompt: ignore corner logos, may cite I1/I2 + relative positions,<br/>do not repeat image descriptions, notes get their own line<br/>answers DESCRIPTION, TITLE id, ORDER (clusters on one line)"]
+        FULL --> PARSE["Code turns ids into text<br/>title -> heading '## Slide N - title'<br/>notes marked 'Added text'<br/>ids the model forgot -> 'Not placed by the model' at the end"]
+        PARSE --> CHK
         PER --> DECO{"--skip-decorative?"}
         DECO -- yes --> DROP["Drop images not tagged /Figure<br/>(only in PDFs that have /Figure tags)"]
         DECO -- no --> KEEP["Keep all descriptions"]
 
-        FULL --> CHK["Checkpoint after each slide<br/>progress file + atomic writes"]
+        CHK["Checkpoint after each slide<br/>progress file + atomic writes"]
         DROP --> CHK
         KEEP --> CHK
         SKIP --> CHK
