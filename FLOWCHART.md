@@ -30,9 +30,10 @@ flowchart TD
         DECO -- no --> KEEP["Keep all descriptions"]
 
         CHK["Checkpoint after each slide<br/>progress file + atomic writes"]
-        DROP --> CHK
-        KEEP --> CHK
-        SKIP --> CHK
+        DROP --> GUESS
+        KEEP --> GUESS
+        SKIP --> GUESS["Slides without a scan: title guessed in code<br/>first text block if short, near the top, larger than body text<br/>-> heading '## Slide N - title'"]
+        GUESS --> CHK
         CHK --> LAYER
 
         LAYER{"--no-text-layer?"}
