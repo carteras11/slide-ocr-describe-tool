@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Second pass over a describe_pdf.py report: remove text that only repeats the slide description.
 
-Usage:   .venv/bin/python clean_summary.py "<out dir>/<name>.description.md"
-         .venv/bin/python clean_summary.py "<...>.description.md" --pages 14,23 --model gemma4:e4b
+Usage:   python3 clean_summary.py "<out dir>/<name>.description.md"
+         python3 clean_summary.py "<...>.description.md" --pages 14,23 --model gemma4:e4b
 
 Per slide (slides without a slide description are skipped), the model sees the slide description, the image
 descriptions and every text line with an id (T1, T2, ...), and answers in plain text:

@@ -16,10 +16,9 @@ Requirements: Linux/macOS, Python 3.10+, [Ollama](https://ollama.com) running lo
 # 1. Vision model (about 7.6 GB). Any Ollama vision model works, gemma4:12b gave the best results here.
 ollama pull gemma4:12b
 
-# 2. Python environment (kept inside the project)
-cd ~/Documents/Scripts/document-ocr
-python3 -m venv .venv
-.venv/bin/pip install pymupdf pikepdf requests rapidocr onnxruntime
+# 2. Python packages (global, no venv)
+sudo apt install -y git python3-pip python3-requests python3-pil python3-numpy python3-opencv
+pip install --user --break-system-packages pymupdf pikepdf rapidocr onnxruntime
 ```
 
 | Package | Used for |
@@ -35,26 +34,26 @@ No GPU or CUDA is needed. (The DeepSeek-OCR / vLLM / CUDA instructions found onl
 
 ```bash
 # one slide, to try it out
-.venv/bin/python describe_pdf.py "deck.pdf" --pages 8
+python3 describe_pdf.py "deck.pdf" --pages 8
 
 # a range / list of slides
-.venv/bin/python describe_pdf.py "deck.pdf" --pages 8-12,27
+python3 describe_pdf.py "deck.pdf" --pages 8-12,27
 
 # the whole deck
-.venv/bin/python describe_pdf.py "deck.pdf" --vision-model gemma4:12b
+python3 describe_pdf.py "deck.pdf" --vision-model gemma4:12b
 
 # OCR + text layer only, no model calls (fast; good for checking the OCR step)
-.venv/bin/python describe_pdf.py "deck.pdf" --no-llm
+python3 describe_pdf.py "deck.pdf" --no-llm
 ```
 
 ```bash
 # several PDFs queued in one command (done one after another; each gets its own <name>_out_<model> folder)
-.venv/bin/python describe_pdf.py "a.pdf" "b.pdf" "c.pdf" --skip-decorative
+python3 describe_pdf.py "a.pdf" "b.pdf" "c.pdf" --skip-decorative
 ```
 
 With several PDFs, `--pages` applies to all of them and `--outdir` is not allowed. A missing file or a PDF that fails is skipped and the queue goes on; Ctrl-C saves the current PDF and stops the queue. A summary of each PDF's status is printed at the end.
 
-For long runs: `nohup .venv/bin/python describe_pdf.py "deck.pdf" > run.log 2>&1 &` then `tail -f run.log`.
+For long runs: `nohup python3 describe_pdf.py "deck.pdf" > run.log 2>&1 &` then `tail -f run.log`.
 Model answers are cached, so if a run is interrupted, re-running the same command resumes where it stopped.
 
 ### Options
@@ -103,7 +102,7 @@ In `<pdf-stem>_out_<model>/` (one folder per model, so runs can be compared):
 
 ## Cleaning up a finished report (`clean_summary.py`)
 
-Second pass over a `.description.md`. Run `.venv/bin/python clean_summary.py "<out dir>/<name>.description.md" [--pages 14,23] [--model gemma4:e4b]`. Slides without a slide description are skipped. For each other slide the model sees the slide description, the image descriptions and every text line with an id (`T1`, `T2`...) and answers in plain text: `REMOVE` (ids of text lines already nearly verbatim in the slide description), `SLASHES` (ids, `S` for the description, whose ` / ` are only line breaks, to become spaces) `TITLE` (the id of the line that is the slide's title, usually `T1`, or `none`; the heading then becomes `## Slide 30 - <title>`), and, if the slide has image descriptions, `NEW DESCRIPTION` (the slide description rewritten without what the image descriptions already say; `none` leaves it alone, and a rewrite that is not shorter or adds new words is rejected). The first text line is never removed from the Text list. It writes `<name>.cleaned.md` and `<name>.cleaned.removed.txt` (everything removed or replaced, for checking) next to the input; the input is not modified. The output is rewritten after every slide, so Ctrl-C is safe.
+Second pass over a `.description.md`. Run `python3 clean_summary.py "<out dir>/<name>.description.md" [--pages 14,23] [--model gemma4:e4b]`. Slides without a slide description are skipped. For each other slide the model sees the slide description, the image descriptions and every text line with an id (`T1`, `T2`...) and answers in plain text: `REMOVE` (ids of text lines already nearly verbatim in the slide description), `SLASHES` (ids, `S` for the description, whose ` / ` are only line breaks, to become spaces) `TITLE` (the id of the line that is the slide's title, usually `T1`, or `none`; the heading then becomes `## Slide 30 - <title>`), and, if the slide has image descriptions, `NEW DESCRIPTION` (the slide description rewritten without what the image descriptions already say; `none` leaves it alone, and a rewrite that is not shorter or adds new words is rejected). The first text line is never removed from the Text list. It writes `<name>.cleaned.md` and `<name>.cleaned.removed.txt` (everything removed or replaced, for checking) next to the input; the input is not modified. The output is rewritten after every slide, so Ctrl-C is safe.
 
 ## Failures
 

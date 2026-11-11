@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Make a slide-style PDF searchable/accessible: OCR text layer + image descriptions.
 
-Setup:   .venv/bin/pip install pymupdf pikepdf requests rapidocr onnxruntime   (already done)
-Usage:   .venv/bin/python describe_pdf.py deck.pdf --pages 8 --vision-model gemma4:12b
-         .venv/bin/python describe_pdf.py deck.pdf --pages 8 --vision-model qwen3-vl:8b
-         .venv/bin/python describe_pdf.py deck.pdf --pages 8 --no-llm     # OCR + text layer only, no model
+Setup:   pip install --user --break-system-packages pymupdf pikepdf requests rapidocr onnxruntime
+Usage:   python3 describe_pdf.py deck.pdf --pages 8 --vision-model gemma4:12b
+         python3 describe_pdf.py deck.pdf --pages 8 --vision-model qwen3-vl:8b
+         python3 describe_pdf.py deck.pdf --pages 8 --no-llm     # OCR + text layer only, no model
 
 Outputs go to <pdf-stem>_out_<model>/ (one dir per model so runs can be compared):
     <stem>_scanned.pdf      PDF with invisible OCR text (selectable/searchable) + /Alt on figures
