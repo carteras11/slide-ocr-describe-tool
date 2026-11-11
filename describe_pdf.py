@@ -13,29 +13,20 @@ Outputs go to <pdf-stem>_out_<model>/ (one dir per model so runs can be compared
     <stem>.json             everything, with bounding boxes (PDF points, origin top-left)
     pages/ images/ raw/     renders, image crops, raw model outputs;  cache.json = model-call cache
 
+Built for PDFs whose pages are only screenshots (see images_to_pdf.py): no native text, so ALL text comes from OCR.
 Pipeline:
-    0. Native text + annotations (Firefox edits) with bboxes; image crops.        (no model)
-    1. RapidOCR on every image crop. Lines that overlap text already in the PDF   (fast, CPU)
-       (same words at the same place) are marked duplicates and left out.
-    2. Vision model, thinking off. Per slide, by number of real images N (tuning constants are at the top):
-         N = 1-2   one longer description per image; with 2 images, fragmented text or --full-scan also a whole-slide scan
-         N >= 3    one whole-slide scan only; a lone image under half the slide in width and height also gets this
-         N = 0     nothing, unless the text is fragmented, the slide has 4+ drawn lines/curves/boxes (a diagram),
-                   or the reader added notes (Firefox/PDF text boxes) - then a whole-slide scan; --full-scan also scans every slide with an image
-       A whole-slide scan sees the slide picture (images boxed + labelled) and EVERY piece of text as an id'd item
-       (T = PDF text, A = added text box, O = OCR line) with position, size, colour and, for flow charts, the step
-       marker it probably sits beside. It answers in plain text: a DESCRIPTION (of what the text does not say) and an
-       ORDER of the ids; the code turns the ids back into text, so the model never retypes it (short output = fast)
-       and no text can be lost (unplaced ids are listed at the end under "Not placed by the model").
+    0. Page images (each page is one full-page picture; native text/annotations are still read if present).
+    1. RapidOCR on every page image (also on rotated copies, --ocr-angles, for angled/vertical text). Lines that
+       overlap text already in the PDF are marked duplicates; low-confidence lines are dropped.
+       The OCR lines are put in reading order IN CODE (merge lines into blocks, then XY-cut on the blocks:
+       bands top to bottom, columns left to right). The model is never asked to reorder text.
+    2. Vision model, thinking off, one whole-slide scan per slide: it sees the slide picture and every OCR line as an
+       id'd item (O1, O2, ... already in reading order, with position and height) and answers in plain text with a
+       DESCRIPTION (what the slide shows that the text does not say; may cite ids) and the TITLE id. The code turns
+       ids back into text. With --no-llm the title is guessed in code (tallest text near the top).
        Slides with very little text also get the neighbouring slides' text as "context only".
-       With --skip-decorative, images in a tagged PDF that are not /Figure-tagged are ignored.
-       Logos repeated on many slides (same image, same spot, in a corner; found from the whole document, not just the
-       requested pages) are always ignored: no description, no OCR, and the whole-slide scan is told to skip corner
-       logos. Footer text repeated in the bottom band is left out of the report the same way.
-       --keep-repeated turns both off.
-    1b. OCR also runs on rotated copies of each image (--ocr-angles) to find angled/vertical text; those lines are
-       placed along their angle in the text layer.
-    3. Insert invisible text for the new OCR lines, write /Alt text, write report.
+       Logos repeated on many slides and repeated footer text are still dropped (--keep-repeated turns that off).
+    3. Insert invisible text for the new OCR lines (text layer), write /Alt text (tagged PDFs only), write report.
 
 Only one Ollama model is ever loaded: lock file + unload-all at start and end, sequential calls.
 """
@@ -64,20 +55,13 @@ OLLAMA = "http://localhost:11434"
 NUM_CTX = 16384
 
 # ---- tuning
-LONG_BYTES = 2000       # description cap per image on slides with 1-2 images
 FULL_DESC_BYTES = 2500  # description cap in a whole-slide scan
-MAX_IMAGES = 2          # slides with MORE images than this get one whole-slide scan instead of per-image calls
 THIN_TEXT_CHARS = 100   # slides with less text than this also get the neighbouring slides' text as context
-BAD_TEXT_SHORT = 10     # text counts as fragmented if more than BAD_TEXT_MAX_SHORT of its lines ...
-BAD_TEXT_MAX_SHORT = 5  # ... have this many characters or fewer (chart labels, diagram boxes)
-SMALL_IMAGE = 0.5       # a lone image covering less than this fraction of the slide width AND height is
-                        # not "the" content: the whole slide is scanned instead
 SCAN_IMAGE_PX = 1280    # longest side of the slide picture sent for a whole-slide scan (fewer image tokens = faster)
-MIN_CONNECTORS = 4      # a slide with at least this many drawn lines/curves/boxes is a diagram and gets a whole-slide scan
-BOX_MAX_PAGE = 0.8      # a drawn box covering more than this share of the page is a background, not a shape
-CONNECTOR_PT = 15       # ... a line or curve counts if it is at least this long (PDF points)
-MARKER_NEAR = 0.12      # a label is "probably" next to the step marker nearest to it if within this fraction
-                        # of the slide's longer side
+BLOCK_HEIGHT_RATIO = 1.6  # OCR lines whose box heights differ by more than this factor are never one block
+BLOCK_LINE_GAP = 1.3    # stacked lines are one block if the gap between them is at most this x the line height
+BLOCK_ROW_GAP = 1.0     # two fragments on one row are one line if the gap between them is at most this x the height
+OCR_PX = 2000           # longest side of the slide image given to OCR (screenshots: all the text comes from here)
 LOGO_AREA = 0.10        # a repeated image bigger than this share of the page is content, not a logo
 LOGO_CORNER = 0.25      # a logo's centre lies within this share of the page width AND height from a corner
 FOOTER_BAND = 0.88      # text lines starting below this share of the page height are footer candidates
@@ -319,22 +303,17 @@ def extract(doc, pages, outdir, min_pt, footers=frozenset()):
             n += 1
             d["images"].append(_image_entry(page, pi, n, r, info.get("xref", 0), False, outdir, pw, ph))
 
-        # drawn shapes: lines/curves (arrows, connectors) and boxes (not a page-sized background)
-        d["connectors"] = sum(
-            1 for dr in page.get_drawings()
-            if any((it[0] in ("l", "c") and math.dist(it[1], it[-1]) >= CONNECTOR_PT) or
-                   (it[0] == "re" and it[1].width * it[1].height < BOX_MAX_PAGE * pw * ph) for it in dr["items"]))
         pix = render(page, dpi=110)
         p = outdir / "pages" / f"p{pi + 1:02d}.png"
         pix.save(p)
         d["page_png"] = str(p)
         result.append(d)
-        log(f"page {pi + 1}: {len(d['text'])} text blocks, {len(d['annotations'])} annotations, {len(d['images'])} images, {d['connectors']} lines/boxes")
+        log(f"page {pi + 1}: {len(d['text'])} text blocks, {len(d['annotations'])} annotations, {len(d['images'])} images")
     return result
 
 
 def _image_entry(page, pi, n, rect, xref, is_annot, outdir, pw, ph):
-    pix = render(page, clip=rect, annots=is_annot)
+    pix = render(page, clip=rect, annots=is_annot, max_px=OCR_PX)
     p = outdir / "images" / f"p{pi + 1:02d}_i{n}.png"
     pix.save(p)
     return {
@@ -384,6 +363,78 @@ def _rotated_detections(engine, path):
         for poly, txt, sc in zip(res.boxes, res.txts or [], res.scores or []):
             pts = np.hstack([np.array(poly, dtype=float), np.ones((len(poly), 1))]) @ Minv.T
             yield pts.tolist(), txt, float(sc)
+
+
+def order_lines(lines):
+    """Reading order from the boxes alone (the model is not trusted to reorder text). 1) Lines that sit together
+    (stacked with a small gap and overlapping/aligned in x, or fragments of one row) are merged into blocks.
+    2) The blocks are ordered by recursive XY-cut: split at the widest empty gutter, horizontal (bands, top to
+    bottom) or vertical (columns, left to right), then recurse. Sets line["block"] (0, 1, 2 ... in reading order)
+    and returns the lines in reading order; lines inside a block go top to bottom, then left to right."""
+    n = len(lines)
+    if n == 0:
+        return lines
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, b = lines[i], lines[j]
+            if "angle" in a or "angle" in b:
+                continue  # angled text stands alone
+            (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = a["bbox"], b["bbox"]
+            ha, hb = ay1 - ay0, by1 - by0
+            hmin = max(1e-6, min(ha, hb))
+            if max(ha, hb) > BLOCK_HEIGHT_RATIO * hmin:
+                continue  # a different text size is a different block (title vs body)
+            v_overlap = min(ay1, by1) - max(ay0, by0)
+            h_overlap = min(ax1, bx1) - max(ax0, bx0)
+            if v_overlap > 0.5 * hmin:  # same row: fragments of one line if close together
+                if -h_overlap <= BLOCK_ROW_GAP * hmin:
+                    parent[find(i)] = find(j)
+            elif -v_overlap <= BLOCK_LINE_GAP * hmin and (h_overlap >= 0.3 * min(ax1 - ax0, bx1 - bx0)
+                                                         or abs(ax0 - bx0) <= hmin):
+                parent[find(i)] = find(j)  # stacked and aligned: next line of the same block
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(lines[i])
+    blocks = []
+    for g in groups.values():
+        h = max(1e-6, sum(l["bbox"][3] - l["bbox"][1] for l in g) / len(g))
+        g.sort(key=lambda l: (round(l["bbox"][1] / (0.6 * h)), l["bbox"][0]))
+        box = [min(l["bbox"][0] for l in g), min(l["bbox"][1] for l in g),
+               max(l["bbox"][2] for l in g), max(l["bbox"][3] for l in g)]
+        blocks.append((box, g))
+    out = []
+    for k, (_, g) in enumerate(xy_cut(blocks)):
+        for l in g:
+            l["block"] = k
+        out += g
+    return out
+
+
+def xy_cut(items):
+    """items = [(bbox, payload)]; returns them in reading order (widest empty gutter first, recursively)."""
+    if len(items) <= 1:
+        return items
+    best = None
+    for axis in (1, 0):  # axis 1: horizontal cut between bands (y); axis 0: vertical cut between columns (x)
+        srt = sorted(items, key=lambda it: it[0][axis])
+        reach = srt[0][0][axis + 2]
+        for k in range(1, len(srt)):
+            gap = srt[k][0][axis] - reach
+            if gap > 0 and (best is None or gap > best[0]):
+                best = (gap, srt, k)
+            reach = max(reach, srt[k][0][axis + 2])
+    if best is None:  # overlapping boxes: top to bottom, then left to right
+        return sorted(items, key=lambda it: (it[0][1], it[0][0]))
+    _, srt, k = best
+    return xy_cut(srt[:k]) + xy_cut(srt[k:])
 
 
 def run_ocr(pages, min_score):
@@ -459,8 +510,7 @@ def run_ocr(pages, min_score):
                     lines.append(line)
                     kept.append(line)
                     n_rot += 1
-            lines.sort(key=lambda l: (round(l["bbox"][1] / 6), l["bbox"][0]))
-            im["ocr"] = lines
+            im["ocr"] = order_lines(lines)
             c = lambda s: sum(1 for l in lines if l["status"].startswith(s))
             log(f"  OCR {d['page']}/{im['id']}: {len(lines)} lines in {time.time() - t:.1f}s "
                 f"({c('new')} new, {c('duplicate')} already in PDF, {c('low')} low-confidence"
@@ -485,11 +535,6 @@ def ocr_text(im, limit=600):
 
 def slide_ocr(d, limit=600):
     return "\n".join(ocr_text(im, limit) for im in real_images(d) if ocr_text(im, limit))[:limit]
-
-
-def fragmented(text):
-    """Text that is probably chart labels / diagram boxes: more than BAD_TEXT_MAX_SHORT very short lines."""
-    return sum(1 for l in text.splitlines() if 0 < len(l.strip()) <= BAD_TEXT_SHORT) > BAD_TEXT_MAX_SHORT
 
 
 def shorten(text, limit):
@@ -531,36 +576,15 @@ def neighbour_block(d, prev, nxt):
             "or summarise it:\n" + "\n\n".join(parts) + "\n\n")
 
 
-def describe_image(llm, d, im, prev, nxt):
-    prompt = (
-        "This is one image from a presentation slide. Describe it for someone who cannot see it, in plain text "
-        "(no JSON, no markdown), in up to about 8 sentences. Be specific: for a chart give the axes and how the data "
-        "compares (what is highest, lowest, where lines cross); for a diagram name its parts, how they connect and "
-        "which way arrows point; for a photo say what it shows. " + BASE_RULES +
-        "\n\n" + text_block(d, im) + neighbour_block(d, prev, nxt) + "Description:"
-    )
-    out = llm.generate(prompt, [Path(im["png"]).read_bytes()], None, f"{d['page']:02d}_{im['id']}_image", LONG_BYTES)
-    im["vision"] = {"description": shorten(out, LONG_BYTES)}
-
-
-def labeled_render(src, d, outdir):
-    """Render the slide with a thin red box + id (I1, I2, ...) over each real image, on a throwaway copy."""
-    tmp = fitz.open(src)
-    page = tmp[d["page"] - 1]
-    for im in real_images(d):
-        r = fitz.Rect(im["bbox"])
-        page.draw_rect(r, color=(1, 0, 0), width=1.2)
-        tag = fitz.Rect(r.x0, r.y0, r.x0 + 4 + 6.5 * len(im["id"]), r.y0 + 13)
-        page.draw_rect(tag, color=(1, 0, 0), fill=(1, 0, 0))
-        page.insert_text((r.x0 + 2, r.y0 + 10), im["id"], fontsize=10, color=(1, 1, 1))
-    p = outdir / "pages" / f"p{d['page']:02d}_labeled.png"
-    render(page, max_px=SCAN_IMAGE_PX, dpi=150).save(p)
-    tmp.close()
+def slide_picture(src, d, outdir):
+    """The slide as one picture for the model (the PDF page is the screenshot; nothing is drawn over it)."""
+    doc = fitz.open(src)
+    p = outdir / "pages" / f"p{d['page']:02d}_scan.png"
+    render(doc[d["page"] - 1], max_px=SCAN_IMAGE_PX, dpi=150).save(p)
+    doc.close()
     return p
 
 
-MARKER_RE = re.compile(r"^(S|[A-Z]?\d{1,3}[A-Za-z]?)$")  # step markers: S, 1, 12, 7F, 10A ...
-ID_RE = re.compile(r"([TAO])\s*(\d+)(?:\s*-\s*[TAO]?\s*(\d+))?", re.I)
 
 
 def slide_items(d):
@@ -584,60 +608,9 @@ def slide_items(d):
         for l in im["ocr"]:
             if l["status"] == "new":
                 n += 1
-                items.append({"id": f"O{n}", "text": l["text"], "bbox": l["bbox"], "size": 0, "colors": [],
-                              "angled": "angle" in l, "where": f"in image {im['id']}"})
+                items.append({"id": f"O{n}", "text": l["text"], "bbox": l["bbox"], "size": round(l["bbox"][3] - l["bbox"][1]),
+                              "colors": [], "angled": "angle" in l, "where": "", "block": l.get("block", n)})
     return items
-
-
-def add_steps(d, items):
-    """Flow charts / numbered diagrams: step markers (S, 1, 2 ... 7F ...) are separate text items from their labels,
-    and labels often alternate above and below the line. So join each marker with the labels beside it into one
-    'step' item (a small model then only has to order numbered steps), and for any other item (notes...) say which
-    step it is probably beside. Works for any layout (labels above/below a horizontal flow, beside a vertical one),
-    on text in the PDF and on OCR'd text alike. Does nothing unless the slide has 3-40 marker-like items."""
-    ctr = lambda it: ((it["bbox"][0] + it["bbox"][2]) / 2, (it["bbox"][1] + it["bbox"][3]) / 2)
-    markers = [it for it in items if MARKER_RE.match(it["text"].strip())]
-    if not 3 <= len(markers) <= 40:  # a stray page number is not a flow chart
-        return items
-    reach = MARKER_NEAR * max(d["width"], d["height"])
-    others = [it for it in items if it not in markers]
-    near = {}
-    for it in others:
-        dist, k = min((math.dist(ctr(it), ctr(m)), k) for k, m in enumerate(markers))
-        if dist <= reach:
-            near[id(it)] = k
-    # labels = the items beside markers that share the most common style (colour, similar size); notes, headings
-    # and titles differ in colour or size and stay separate
-    styles = [tuple(it["colors"]) for it in others if id(it) in near]
-    if not styles:
-        return items
-    colour = max(set(styles), key=styles.count)
-    sizes = sorted(it["size"] for it in others if id(it) in near and tuple(it["colors"]) == colour)
-    med = sizes[len(sizes) // 2]
-    labels = {k: [] for k in range(len(markers))}
-    for it in others:
-        if id(it) in near and tuple(it["colors"]) == colour and abs(it["size"] - med) <= max(3, 0.3 * med):
-            labels[near[id(it)]].append(it)
-    merged, gone = [], set()
-    for k, m in enumerate(markers):
-        ls = sorted(labels[k], key=lambda it: (round(it["bbox"][1] / 4), it["bbox"][0]))
-        gone.update(id(l) for l in ls)
-        boxes = [m["bbox"]] + [l["bbox"] for l in ls]
-        step = dict(m, step=True, text=" ".join([m["text"].strip()] + [l["text"] for l in ls]),
-                    bbox=[min(b[0] for b in boxes), min(b[1] for b in boxes),
-                          max(b[2] for b in boxes), max(b[3] for b in boxes)], parts=boxes)
-        merged.append(step)
-    rest = [it for it in others if id(it) not in gone]
-    for it in rest:  # e.g. a note: which step is it beside?
-        dist, st = min((min(gap(it["bbox"], b)[0] for b in s_["parts"]), k, s_) for k, s_ in enumerate(merged))[::2]
-        if dist <= reach / 2:
-            it["near"] = st["text"][:40]
-    keep = {id(it) for it in rest} | {id(m) for m in markers}
-    out = []
-    for it in items:  # original order, markers replaced by their merged step
-        if id(it) in keep:
-            out.append(merged[markers.index(it)] if it in markers else it)
-    return out
 
 
 def item_line(d, it):
@@ -652,168 +625,103 @@ def item_line(d, it):
         meta.append("READER'S NOTE")
     if it["angled"]:
         meta.append("angled")
-    if it.get("step"):
-        meta.append("step")
-    elif it.get("near"):
-        meta.append(f"probably beside step '{it['near']}'")
     return f"{it['id']} [{'; '.join(meta)}]: {it['text']}"
 
 
-def parse_scan(out, items):  # returns (description, layout, title text or None)
-    """Split the model's plain-text answer into (description, layout). The answer is
-        DESCRIPTION <prose, may mention items by id>   ORDER <ids in reading order, one output line per line,
-        blank line between groups, ranges like O5-O12>.
-    Ids in the description are replaced by their text; ids in ORDER become lines of text; ids the model left out of
-    ORDER are appended at the end under "Not placed by the model" so no text is lost (and so it can be checked).
-    A items (the reader's own notes) are marked in bold. A TITLE section names the id of the slide's title; that text
-    goes into the slide heading instead of the layout. layout is None if there is no usable ORDER section."""
+def parse_scan(out, items):  # returns (description, title id or None)
+    """Split the model's plain-text answer: DESCRIPTION <prose, may mention items by id>  TITLE <id of the title>.
+    Ids in the description are replaced by their text. (The reading order of the text is NOT taken from the model.)"""
     by_id = {it["id"]: it["text"] for it in items}
-    m = re.search(r"(?im)^\W*order\W*$", out)
-    desc, order = (out[:m.start()], out[m.end():]) if m else (out, "")
-    title = None
-    t = re.search(r"(?im)^\W*title\W*$", desc)
+    desc, title = out, None
+    t = re.search(r"(?im)^\W*title\W*$", out)
     if t:
-        tid = re.search(r"\b([TO]\d+)\b", desc[t.end():])
+        tid = re.search(r"\b([TAO]\d+)\b", out[t.end():])
         if tid and tid.group(1) in by_id:
-            title = by_id[tid.group(1)].replace(" / ", " ").strip()
-        desc = desc[:t.start()]
+            title = tid.group(1)
+        desc = out[:t.start()]
     desc = re.sub(r"(?im)^\W*description\W*", "", desc.strip(), count=1)
     desc = re.sub(r"\[?\b([TAO])(\d+)\b\]?", lambda x: f'"{by_id[x.group(1) + x.group(2)]}"'
                   if x.group(1) + x.group(2) in by_id else x.group(0), desc)
-    noted = {it["id"] for it in items if it.get("note") or it["id"].startswith("A")}
-    mark = lambda i: f"**Added text: {by_id[i]}**" if i in noted else by_id[i]
-    used, groups, cur = set(), [], []
-    for line in order.splitlines() + [""]:
-        ids = []
-        for kind, a, b in ID_RE.findall(line):
-            lo, hi = int(a), int(b or a)
-            ids += [f"{kind.upper()}{k}" for k in range(lo, max(lo, hi) + 1)]
-        ids = [i for i in dict.fromkeys(ids) if i in by_id and i not in used]  # each id is placed once
-        if ids:
-            used.update(ids)
-            cur.append(" ".join(mark(i) for i in ids))
-        elif not line.strip() and cur:
-            groups.append(cur)
-            cur = []
-    if not groups:
-        return " ".join(desc.split()), None, None
-    rest = [mark(it["id"]) for it in items if it["id"] not in used and not (title and it["text"].replace(" / ", " ").strip() == title)]
-    if rest:
-        groups.append(["**Not placed by the model:**"] + rest)
-    if title:  # the title moves to the heading; take it out of the layout
-        groups = [[l for l in g if l != title and l.replace(" / ", " ").strip() != title] for g in groups]
-        groups = [g for g in groups if g]
-    return " ".join(desc.split()), groups, title
+    return " ".join(desc.split()), title
 
 
-TITLE_WORDS = 12        # a title guessed without the model is at most this many words,
+def guess_title_id(items, page_height):
+    """Title when the model gave none: the tallest text in the top third, if it is clearly larger than the body."""
+    if not items:
+        return None
+    sizes = sorted(it["size"] for it in items)
+    body = sizes[len(sizes) // 2]
+    top = [it for it in items if it["bbox"][1] < TITLE_TOP * page_height and len(it["text"].split()) <= TITLE_WORDS
+           and re.search(r"[A-Za-z]{3}", it["text"])]
+    best = max(top, key=lambda it: it["size"], default=None)
+    return best["id"] if best and best["size"] >= TITLE_SIZE * body else None
+
+
+def build_layout(d, title_id=None):
+    """The slide's text as groups of lines in reading order, from the OCR boxes alone: one group per block of
+    order_lines(); the title (if any) is left out because it goes into the heading. Returns (layout, title text)."""
+    items = slide_items(d)
+    if not items:
+        return None, None
+    ids = {it["id"] for it in items}
+    if title_id not in ids:
+        title_id = guess_title_id(items, d["height"])
+    groups, title = {}, None
+    for it in items:
+        text = it["text"].replace(" / ", " ")
+        if it["id"] == title_id:
+            title = text.strip()
+        else:
+            groups.setdefault(it["block"], []).append(text)
+    return [g for _, g in sorted(groups.items())] or None, title
+
+
+TITLE_WORDS = 12        # a title is at most this many words,
 TITLE_TOP = 0.3         # starts in the top share of the page,
-TITLE_SIZE = 1.15       # and is set at least this much larger than the body text
+TITLE_SIZE = 1.05       # and is set at least this much larger than the typical line (OCR box heights are noisy)
 
-TEXT_ONLY_RULE = (
-    "This slide has no images and no diagram, only text. Write at most two short sentences: what kind of slide it is "
-    "and, if there are notes (A items, or text in a different colour), which part of the slide each one is about. "
-    "Do NOT summarize, list or restate the text; it is shown in full next to your answer.")
+SCAN_RULES = (
+    "This is a screenshot of a presentation slide: the whole page is one picture, with no real text in it. Below is "
+    "every piece of text a program (OCR) found in it, each with an ID (O1, O2, ...), its position (x and y, as a "
+    "percentage of the slide from the top-left) and its height. The OCR can misread characters, split or merge "
+    "lines, and pick up noise from diagrams or photos, so trust the picture over the text where they disagree. "
+    "The IDs are already in reading order and the text is shown to the reader as it is, so do not retype or "
+    "summarise it.")
 
 
 def full_scan(llm, d, src, outdir, prev, nxt):
-    """Whole-slide pass. The model sees the slide picture and every piece of text as an id'd item, and answers in
-    plain text: a description, then the ids in reading order (it never retypes the text, so its output stays short)."""
-    items = add_steps(d, slide_items(d))
-    real = real_images(d)
-    described = [im for im in real if im["vision"].get("description")]
-    textonly = not real and d["connectors"] < MIN_CONNECTORS  # only text (and maybe notes): nothing to describe but the notes
+    """Whole-slide pass: the model sees the slide picture and every OCR line as an id'd item and answers in plain
+    text with a description and the id of the title. Reading order is decided in code (order_lines), not here."""
+    items = slide_items(d)
     prompt = (
-        "This is a presentation slide. " +
-        (f"Red boxes labelled {', '.join(im['id'] for im in real)} were drawn on the picture by a tool to mark the "
-         "embedded images (the report labels them the same way); you may refer to an image by its label and say where "
-         "images sit relative to each other and to the text, but ignore the boxes themselves. " if real else "") +
-        "Ignore any logo in a top corner of the slide (not content): do not describe it. "
-        "Below is every piece of text on it, each with an ID (T = text in the PDF, A = a note the READER wrote on top "
-        "of the PDF, which is not part of the slide itself (a T item tagged READER'S NOTE is one too), O = a line read from inside an image by OCR, which may be "
-        "misread) and its position, size and, if unusual, colour.\n\n" +
-        ("Already written for the images:\n" + "\n".join(
-            f"{im['id']} (x={round(100 * im['bbox'][0] / d['width'])}% y={round(100 * im['bbox'][1] / d['height'])}%, "
-            f"{round(100 * (im['bbox'][2] - im['bbox'][0]) / d['width'])}% wide): {shorten(im['vision']['description'], 600)}"
-            for im in described) + "\nDo not repeat these. In the DESCRIPTION cover only what they do not: how the images "
-            "relate to each other and to the text, where they sit, and the slide's overall point (one short sentence if "
-            "they already cover everything).\n\n" if described else "") +
+        SCAN_RULES + "\n\n"
         "Answer in plain text (no JSON, no markdown) in exactly this format:\n"
-        "DESCRIPTION\n" +
-        (TEXT_ONLY_RULE if textonly else
-         "What the slide shows that the text does NOT already say, up to about "
-         f"{FULL_DESC_BYTES // 250} sentences. Be specific: for a chart give the axes and how each series compares "
-         "(what is highest, lowest, where lines cross); for a diagram name its parts, how they connect and which way "
-         "arrows point; say how the images relate to the text. If there are notes (A items, or text in a different "
-         "colour), say which part of the slide each one is about. You may point at a text item by its ID (for example "
-         "'the curve labelled T14') instead of retyping it. " + BASE_RULES) + "\n"
+        "DESCRIPTION\n"
+        f"What the slide shows that the text does NOT already say, up to about {FULL_DESC_BYTES // 250} sentences. "
+        "Be specific: for a chart give the axes and how each series compares (what is highest, lowest, where lines "
+        "cross); for a diagram name its parts, how they connect and which way arrows point; for a photo or "
+        "screenshot say what it shows. If the slide is only text, one or two sentences on what kind of slide it is. "
+        "You may point at a text item by its ID (for example 'the curve labelled O14') instead of retyping it. " +
+        BASE_RULES + "\n"
         "TITLE\n"
         "The ID of the text that is the slide's title (usually the first or largest text at the top; it may be "
-        "several words), or none.\n"
-        "ORDER\n"
-        "The IDs of the text in the order it should be read, so that the slide's text reads logically. IDs on one "
-        "line are shown together on one line, so put the IDs that belong together (one bullet, one label with its "
-        "box, one cluster of a diagram) on the same line and leave a blank line between groups of related lines. "
-        "Example:\nT2 T3\nT4\n\nO1 O2 O3\nO4 O5\n\nA1\n"
-        "A range is O5-O12. Order: the main text (for a flow chart, in the order of the flow; items tagged 'step' are "
-        "numbered, keep them in number order), then the text inside each image as its own group; for a diagram, go "
-        "part by part so each label stays with the part it names. The reader's notes (A items, and text in a "
-        "different colour) go on their own line right after the slide text they refer to. Use each ID once and leave "
-        "out junk OCR lines. Do not include the title here.\n\n"
-        "Text items:\n" + "\n".join(item_line(d, it) for it in items) + "\n\n" + neighbour_block(d, prev, nxt)
+        "several lines), or none.\n\n"
+        "Text items:\n" + ("\n".join(item_line(d, it) for it in items) or "(no text found)") + "\n\n" +
+        neighbour_block(d, prev, nxt)
     )
-    img = labeled_render(src, d, outdir)
-    out = llm.generate(prompt, [img.read_bytes()], None, f"{d['page']:02d}_scan", FULL_DESC_BYTES + 400 + 8 * len(items))
-    desc, layout, title = parse_scan(out, items)
-    d["slide"] = {"description": shorten(desc, FULL_DESC_BYTES), "title": shorten(title, 90) if title else None}
-    d["layout"] = layout
+    img = slide_picture(src, d, outdir)
+    out = llm.generate(prompt, [img.read_bytes()], None, f"{d['page']:02d}_scan", FULL_DESC_BYTES + 400)
+    desc, title_id = parse_scan(out, items)
+    d["slide"] = {"description": shorten(desc, FULL_DESC_BYTES), "title_id": title_id}
 
 
-def is_small(d, im):
-    x0, y0, x1, y1 = im["bbox"]
-    return (x1 - x0) < SMALL_IMAGE * d["width"] and (y1 - y0) < SMALL_IMAGE * d["height"]
-
-
-def guess_title(d):
-    """Title for a slide that was not scanned: the first text block when it is short, near the top and set larger
-    than the body text. Returns the block or None."""
-    sizes = sorted(l["size"] for b in d["text"] for l in b["lines"] for _ in range(max(1, len(l["text"]) // 10)))
-    if not sizes:
-        return None
-    body = sizes[len(sizes) // 2]
-    for b in d["text"]:
-        text = " ".join(b["text"].split())
-        if not re.search(r"[A-Za-z]{3}", text):
-            continue  # a page number or stray mark: look at the next block
-        size = max(l["size"] for l in b["lines"])
-        if len(text.split()) <= TITLE_WORDS and b["bbox"][1] < TITLE_TOP * d["height"] and size >= TITLE_SIZE * body:
-            return b
-        return None  # the first real text is not a title
-    return None
-
-
-def describe_page(llm, d, src, outdir, prev, nxt, full_all):
-    real = real_images(d)
-    n = len(real)
-    frag = fragmented(native_context(d))
-    drawn = d["connectors"] >= MIN_CONNECTORS  # a diagram drawn with lines / boxes
-    notes = any(a["text"] for a in d["annotations"])  # the reader's own notes: where they sit matters
-    diagram = drawn or notes or (full_all and n >= 1)  # --full-scan also covers every slide with an image
-    if n == 0 and not (frag or diagram):
-        log(f"== slide {d['page']}: skipped (no images, nothing to scan)")
+def describe_page(llm, d, src, outdir, prev, nxt):
+    n = len(real_images(d))
+    if n == 0:
+        log(f"== slide {d['page']}: skipped (no image on the page)")
         return
-    if n > MAX_IMAGES or n == 0 or (n == 1 and is_small(d, real[0])):
-        log(f"== slide {d['page']}: {n} image(s), {d['connectors']} lines/boxes -> whole-slide scan")
-        full_scan(llm, d, src, outdir, prev, nxt)
-        return
-    log(f"== slide {d['page']}: {n} image(s) -> {n} image call(s)" + (" + whole-slide scan" if n > 1 or diagram or frag else ""))
-    for im in real:
-        describe_image(llm, d, im, prev, nxt)
-    if n > 1 or diagram or frag:
-        try:
-            full_scan(llm, d, src, outdir, prev, nxt)
-        except Exception as e:  # not fatal: the slide keeps its image descriptions
-            log(f"  !! whole-slide scan failed: {e}")
+    log(f"== slide {d['page']}: whole-slide scan")
+    full_scan(llm, d, src, outdir, prev, nxt)
 
 
 # --------------------------------------------------------------------------- step 3: outputs
@@ -1127,9 +1035,6 @@ def main():
     ap.add_argument("--outdir", help="output folder (single PDF only; default <name>_out_<model>)")
     ap.add_argument("--min-image-pt", type=float, default=40, help="ignore images smaller than this (PDF points)")
     ap.add_argument("--ocr-min-score", type=float, default=0.7, help="drop OCR lines below this confidence")
-    ap.add_argument("--full-scan", action="store_true",
-                    help="also run the whole-slide scan on every slide that has an image (diagrams drawn with arrows and "
-                         "fragmented-text slides are scanned anyway; plain text-only slides never are)")
     ap.add_argument("--skip-decorative", action="store_true",
                     help="in a tagged PDF, ignore images that are not /Figure-tagged (watermarks, backgrounds)")
     ap.add_argument("--keep-repeated", action="store_true",
@@ -1268,15 +1173,15 @@ def process(a, src):
                 ocr_once(prev)  # neighbours' OCR text is part of the context
                 ocr_once(nxt)
                 try:
-                    describe_page(llm, d, src, outdir, prev, nxt, a.full_scan)
+                    describe_page(llm, d, src, outdir, prev, nxt)
                 except Exception as e:
                     log(f"  !! slide {d['page']} failed ({e}); skipping it, continuing with the next slide")
                     failed.append(d["page"])
                     continue
-            if not d.get("layout"):  # not scanned: the model gave no title, so guess one from the text
-                tb = guess_title(d)
-                if tb:
-                    d["slide"] = dict(d.get("slide") or {}, title=shorten(" ".join(tb["text"].split()), 90), title_id=tb["id"])
+            layout, title = build_layout(d, (d.get("slide") or {}).get("title_id"))  # reading order + title, in code
+            d["layout"] = layout
+            if title:
+                d["slide"] = dict(d.get("slide") or {}, title=shorten(title, 90))
             real = real_images(d)
             done.append(d)  # only reached when the whole slide finished
             if real:

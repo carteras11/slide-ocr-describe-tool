@@ -1,6 +1,6 @@
 # document-ocr
 
-Make a slide-style PDF **searchable and accessible**, entirely locally:
+Make a slide-style PDF **searchable and accessible**, entirely locally. This branch (`screenshot-pdf`) is tuned for PDFs whose pages are only screenshots of slides (no real text, no tags), so all text comes from OCR:
 
 - text that lives inside images becomes selectable/searchable (invisible OCR text layer),
 - every figure gets a written description (PDF alt text), including arrows and what points to what,
@@ -29,6 +29,14 @@ pip install --user --break-system-packages pymupdf pikepdf rapidocr onnxruntime
 | `requests` | talking to Ollama's local API |
 
 No GPU or CUDA is needed. (The DeepSeek-OCR / vLLM / CUDA instructions found online are for NVIDIA GPUs and are not used.)
+
+## Making the PDF from screenshots (`images_to_pdf.py`)
+
+```bash
+python3 images_to_pdf.py shots/ -o deck.pdf        # shots/ = folder of png/jpg/webp/... files
+```
+
+One image per page, in plain alphabetical filename order (so `10.png` sorts before `2.png`; zero-pad the names: `01.png`, `02.png`). Pages are 16:9 (960 x 540 pt). Each image is scaled up or down, without stretching, to fit with the same minimum margin on every slide (`--margin`, percent of page height, default 4): the limiting side sits one margin from the edge and the other side is centred. Images are embedded as they are. Other options: `--width` (page width in points), `--force` (overwrite). Needs only `pymupdf`.
 
 ## Usage
 
@@ -63,10 +71,9 @@ Model answers are cached, so if a run is interrupted, re-running the same comman
 | `--pages` | all | 1-based, e.g. `8`, `1-4,7` |
 | `--vision-model` | `gemma4:12b` | any Ollama vision model |
 | `--no-llm` | off | OCR + text layer only |
-| `--
+| `--keep-repeated` | off | keep repeated logos and footer text (see below) |
 | `--ocr-min-score` | 0.7 | OCR lines below this confidence are dropped |
 | `--min-image-pt` | 40 | ignore images smaller than this (PDF points) |
-| `--full-scan` | off | also run the whole-slide scan on every slide that has an image (shape-drawn diagrams and fragmented-text slides are scanned anyway) |
 | `--ocr-angles` | `45,-45,90,-90` | extra OCR passes on rotated copies of each image, for angled/vertical text; `none` to disable (about 5 s extra per image) |
 | `--skip-decorative` | off | in a tagged PDF, ignore images that are not `/Figure`-tagged (watermarks, backgrounds). By default they are described too |
 | `--no-text-layer` / `--no-alt` | off | skip that output |
@@ -86,7 +93,7 @@ In `<pdf-stem>_out_<model>/` (one folder per model, so runs can be compared):
 | File | Contents |
 |---|---|
 | `<stem>_scanned.pdf` | the new PDF: invisible OCR text + `/Alt` descriptions on figures |
-| `<stem>.description.md` | per-slide report: short descriptions, Firefox annotations, new OCR text |
+| `<stem>.description.md` | per-slide report: title, slide description, OCR text in reading order |
 | `<stem>.json` | all of the above with bounding boxes (PDF points, origin top-left) |
 | `pages/`, `images/`, `raw/` | slide renders, image crops, raw model answers (look here if something seems off) |
 | `cache.json` | cached model calls |
@@ -96,9 +103,11 @@ In `<pdf-stem>_out_<model>/` (one folder per model, so runs can be compared):
 1. **Read the PDF (no model).** Native text blocks and lines with bounding boxes; annotations (the text boxes added in the Firefox PDF editor are stored as `FreeText` annotations with an exact box and text); embedded images with their position on the slide. Each embedded image is rendered to a PNG crop.
 2. **Decorative images (only with `--skip-decorative`).** In a tagged PDF, images that are not inside a `/Figure` tag (box fills, backgrounds, inline images) are treated as decorative and are not described.
 3. **OCR each image** (also on copies rotated by `--ocr-angles`, to catch angled and vertical text) with RapidOCR, which returns text lines with boxes. A line is dropped as a duplicate if it overlaps text that is already selectable in the PDF at the same place and the words match (small OCR misreads are tolerated). Low-confidence lines are skipped. What remains is the "new" image text.
-4. **Describe with the vision model** (thinking off, one request at a time, only one model resident in Ollama). By real images per slide: **1-2** a longer description per image (up to ~2000 bytes), plus a whole-slide scan when there are 2; **3+** a whole-slide scan only; a lone image under half the slide in width and height also gets the scan; **0** nothing, unless the text is fragmented (more than 5 lines of 10 characters or fewer), the slide has at least 4 drawn lines/curves/boxes (a diagram; a page-sized background box does not count), or you added notes with Firefox/PDF text boxes (where a note sits matters). `--full-scan` additionally scans every slide that has an image. Slides that are not scanned get a title from the code instead: the first text block, if it is at most 12 words, starts in the top 30% of the page and is set at least 15% larger than the body text; it goes into the heading and leaves the text list. The scan sees the slide picture (images boxed and labelled I1, I2...) and every piece of text as an id'd item: `T` PDF text, `A` a reader's note (a T item the editor duplicated as a note is tagged READER'S NOTE; notes are shown as bold "Added text"), `O` OCR line, each with position, size and unusual colour/angle (numbered flow-chart steps are joined with their labels in code first). On a text-only slide (no images, no diagram) the description is limited to two sentences, so it does not restate the text. On slides whose images were already described, the scan is given those descriptions with their positions and told not to repeat them (it may cite I1/I2). The model answers in plain text (no JSON): a `DESCRIPTION` (up to ~2500 bytes, specific about charts and diagrams; it may point at items by id) a `TITLE` (the id of the title text; it becomes the heading `## Slide N - title` and leaves the text list) and an `ORDER` section listing the ids in reading order, ids that belong together on one line and a blank line between groups. The script turns the ids back into text, so the model never retypes it, which keeps its output short and fast; any id it leaves out is listed at the end under "Not placed by the model" so you can check that no text is lost. Slides with under 100 characters of text also get the previous/next slide's text as "context only". The limits are constants at the top of `describe_pdf.py`.
+4. **Put the OCR text in reading order (in code, no model).** OCR lines are merged into blocks (lines stacked with a small gap and aligned or overlapping in x, or fragments on one row; different box heights never merge, so a title stays apart from the body; angled lines stand alone). The blocks are then ordered by recursive XY-cut: split at the widest empty gutter, a horizontal one (bands, top to bottom) or a vertical one (columns, left to right), and recurse. Each block is one group in the report's text list. The OCR ids (`O1`, `O2`...) are numbered in this order. Tuning constants (`BLOCK_*`) are at the top of `describe_pdf.py`. Limitation: a table is read column by column when its columns have clear gutters.
 
-5. **Write outputs.** Text boxes added in the Firefox editor exist only as annotations, which viewers don't search, so their text is also inserted as invisible page text at their exact line positions (Ctrl-F finds them). Invisible text (render mode 3) is inserted at each new OCR line's box, sized so selection boxes match the image text. `/Alt` is written onto the matching `/Figure` tags (images are matched to tags through the page's marked-content IDs). For 3+ image slides the whole-slide description goes on the page's first `/Figure` tag.
+5. **Describe with the vision model** (thinking off, one request at a time, only one model resident in Ollama). Every slide gets exactly one whole-slide scan (a page with no image is skipped). The model sees the slide picture and every OCR line as an id'd item with position and height, and is told that it is a screenshot, that the text is OCR (it may be misread, split, merged or noise, so the picture wins), and that the ids are already in reading order. It answers in plain text (no JSON): a `DESCRIPTION` (up to ~2500 bytes, specific about charts and diagrams; it may point at items by id, which the script turns back into text) and a `TITLE` (the id of the title text; it becomes the heading `## Slide N - title` and leaves the text list). **The model is not asked to order the text**, and nothing it omits can be lost, because the text list comes from step 4. If the model gives no title (or with `--no-llm`), the title is guessed in code: the tallest line starting in the top 30% of the page, at most 12 words, at least 5% taller than the typical line. Slides with under 100 characters of native text (all of them, for screenshots) also get the previous/next slide's OCR text as "context only". The limits are constants at the top of `describe_pdf.py`.
+
+6. **Write outputs.** Text boxes added in the Firefox editor exist only as annotations, which viewers don't search, so their text is also inserted as invisible page text at their exact line positions (Ctrl-F finds them). Invisible text (render mode 3) is inserted at each new OCR line's box, sized so selection boxes match the image text. `/Alt` is written onto the matching `/Figure` tags (images are matched to tags through the page's marked-content IDs).
 
 ## Cleaning up a finished report (`clean_summary.py`)
 
@@ -106,7 +115,7 @@ Second pass over a `.description.md`. Run `python3 clean_summary.py "<out dir>/<
 
 ## Failures
 
-A failed model call is retried once; if it fails again the slide is skipped, the run continues, and the progress file lists it under `slides FAILED` (re-run the same command to retry just those, as the rest comes from the cache). A failed supplementary whole-slide scan (after per-image calls) only skips the scan.
+A failed model call is retried once; if it fails again the slide is skipped, the run continues, and the progress file lists it under `slides FAILED` (re-run the same command to retry just those, as the rest comes from the cache).
 
 ## Interrupting (Ctrl-C) and progress
 
