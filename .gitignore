@@ -3,3 +3,5 @@ __pycache__/
 *_out_*/
 hw_security/
 *.pdf
+decks/
+*.log
