@@ -6,29 +6,44 @@ Kept in sync with `describe_pdf.py`, `images_to_pdf.py` and `clean_summary.py` (
 flowchart TD
     SHOTS(["folder of screenshots"]) --> I2P["images_to_pdf.py<br/>filename order, 16:9 pages (960x540 pt)<br/>one scale per image, equal minimum margin (--margin 4%),<br/>centred on the other axis"]
     I2P --> PDF0[("deck.pdf")]
-    PDF0 --> CMD
-    CMD(["describe_pdf.py a.pdf b.pdf ...<br/>--outdir only with one PDF"]) --> QUEUE
+    PDF0 -.-> CMD
+    CMD(["describe_pdf.py a.pdf b.pdf ...<br/>--outdir only with one PDF<br/>--screenshots for screenshot-only PDFs"]) --> QUEUE
 
     subgraph DESCRIBE["describe_pdf.py"]
         QUEUE["Queue: take the next PDF<br/>missing file / failure / folder in use -> skip, go on<br/>Ctrl-C -> save this PDF, stop the queue"]
         QUEUE --> ARGS["Per PDF: output folder name_out_model<br/>--pages --force --vision-model (gemma4:12b)"]
         ARGS --> RESUME["Load prior results + cache.json<br/>(slides from an earlier run are kept)"]
-        RESUME --> EXTRACT["Per page: extract native text, images,<br/>colours, angles<br/>--min-image-pt (40)"]
+        RESUME --> EXTRACT["Per page: extract native text, images,<br/>colours, angles, connector count<br/>--min-image-pt (40)"]
         EXTRACT --> FOOT["Find repeated footer text in the WHOLE document<br/>same line (digits ignored) in the bottom 12%, 3+ pages<br/>-> left out of the report (course, term, slide number)"]
         FOOT --> LOGO["Find repeated logos in the WHOLE document<br/>same image, same corner spot, 3+ pages<br/>(+ same picture at another size)<br/>-> decorative: no description, no OCR<br/>--keep-repeated turns this off"]
         LOGO --> OCR["RapidOCR on the remaining images<br/>--ocr-min-score (0.7)<br/>--ocr-angles (45,-45,90,-90 or none)"]
-        OCR --> ORDER["Reading order IN CODE (not by the model)<br/>merge OCR lines into blocks, then XY-cut on the blocks<br/>(bands top to bottom, columns left to right)<br/>ids O1, O2... numbered in this order"]
-        ORDER --> NOLLM{"--no-llm?"}
-        NOLLM -- yes --> GUESS
-        NOLLM -- no --> ROUTE{"Page has an image?"}
-        ROUTE -- no --> GUESS
-        ROUTE -- yes --> FULL
-        FULL["Whole-slide scan (every slide, one call)<br/>prompt: this is a screenshot, all text is OCR (may be misread, split, noisy),<br/>the picture wins, ids are already in reading order<br/>sees the slide picture + every OCR line as an id'd item (position, height)<br/>+ neighbour slides' OCR text as context<br/>answers DESCRIPTION (may cite ids) and TITLE id (no ORDER)"]
-        FULL --> PARSE["Code turns ids in the description into text<br/>title id -> heading '## Slide N - title'"]
-        PARSE --> GUESS["Code builds the text list from the blocks (one group per block)<br/>no model title: tallest line near the top (title guess)<br/>title leaves the text list"]
-        GUESS --> CHK
+        OCR --> SHOT{"--screenshots?"}
+        SHOT -- yes --> ORDER["Reading order IN CODE (not by the model)<br/>merge OCR lines into blocks, then XY-cut on the blocks<br/>(bands top to bottom, columns left to right)<br/>ids O1, O2... numbered in this order"]
+        ORDER --> SNOLLM{"--no-llm?"}
+        SNOLLM -- yes --> SGUESS
+        SNOLLM -- no --> SFULL["Whole-slide scan, every slide, one call<br/>prompt: screenshot, all text is OCR (may be misread, split, noisy),<br/>the picture wins, ids already in reading order<br/>sees slide picture + every OCR line (position, height)<br/>+ neighbour slides' OCR text<br/>answers DESCRIPTION (may cite ids) and TITLE id, no ORDER"]
+        SFULL --> SGUESS["Code builds the text list from the blocks<br/>title = model's id, else tallest line near the top<br/>title leaves the text list"]
+        SGUESS --> CHK
+        SHOT -- no --> NOLLM{"--no-llm?"}
+        NOLLM -- yes --> LAYER
+        NOLLM -- no --> ROUTE{"Route page"}
+
+        ROUTE -- "plain text slide: no images, under 4 lines/boxes,<br/>no reader notes, text not fragmented" --> SKIP["Skip model"]
+        ROUTE -- "4+ drawn lines/curves/boxes, OR reader notes (Firefox),<br/>OR fragmented text, OR 3+ images, OR --full-scan" --> FULL
+        ROUTE -- "1-2 real images" --> PER["Per-image description<br/>with neighbour slides for context<br/>(if native text < 100 chars)"]
+        PER -- "if the slide also qualifies for a scan" --> FULL
+        FULL["Full-slide scan (sees the picture + image descriptions already written)<br/>text items: T = PDF text, A / READER'S NOTE = reader's own notes,<br/>O = OCR line; step markers merged with their labels<br/>prompt: ignore corner logos, may cite I1/I2 + relative positions,<br/>do not repeat image descriptions, notes get their own line<br/>text-only slide: description limited to 2 sentences (kind of slide + what notes refer to)<br/>answers DESCRIPTION, TITLE id, ORDER (clusters on one line)"]
+        FULL --> PARSE["Code turns ids into text<br/>title -> heading '## Slide N - title'<br/>notes marked 'Added text'<br/>ids the model forgot -> 'Not placed by the model' at the end"]
+        PARSE --> CHK
+        PER --> DECO{"--skip-decorative?"}
+        DECO -- yes --> DROP["Drop images not tagged /Figure<br/>(only in PDFs that have /Figure tags)"]
+        DECO -- no --> KEEP["Keep all descriptions"]
 
         CHK["Checkpoint after each slide<br/>progress file + atomic writes"]
+        DROP --> GUESS
+        KEEP --> GUESS
+        SKIP --> GUESS["Slides without a scan: title guessed in code<br/>first text block if short, near the top, larger than body text<br/>-> heading '## Slide N - title'"]
+        GUESS --> CHK
         CHK --> LAYER
 
         LAYER{"--no-text-layer?"}
