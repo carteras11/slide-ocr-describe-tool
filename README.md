@@ -1,119 +1,112 @@
-# document-ocr
+# slide-ocr-describe-tool
 
-Make a slide-style PDF **searchable and accessible**, entirely locally:
+Make slide PDFs **searchable and accessible**, entirely on your own machine (no cloud, no GPU needed):
 
-- text that lives inside images becomes selectable/searchable (invisible OCR text layer),
-- every figure gets a written description (PDF alt text), including arrows and what points to what,
-- a Markdown report lists everything found, with bounding boxes.
+- **Searchable text.** Text that only exists inside images is read with OCR and added as an invisible, selectable text layer.
+- **Descriptions.** A local vision model (via [Ollama](https://ollama.com)) describes each figure and slide, including charts, diagrams and which arrow points where. The descriptions are written into the PDF as alt text where the PDF is tagged.
+- **A Markdown report** of every slide: title, description and all of its text in reading order (plus a JSON file with bounding boxes).
+- **Screenshot decks.** `images_to_pdf.py` turns a folder of slide screenshots into a 16:9 PDF, and `--screenshots` mode handles PDFs where every page is just a picture.
 
-The original PDF is never modified. Results go in a new `<name>_scanned.pdf`.
+The original PDF is never modified. Results go in a new `<name>_scanned.pdf` next to the report.
+
+![Program flowchart](docs/flowchart.png)
+
+(The diagram's source is [FLOWCHART.md](FLOWCHART.md), which GitHub also renders.)
+
+## Contents
+
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Options](#options)
+- [Output](#output)
+- [How it works](#how-it-works)
+- [Screenshots mode](#screenshots-mode---screenshots)
+- [Cleaning up a report](#cleaning-up-a-report-clean_summarypy)
+- [Long runs, interruptions and failures](#long-runs-interruptions-and-failures)
+- [Notes and limitations](#notes-and-limitations)
+- [Troubleshooting](#troubleshooting)
+- [Possible improvements](#possible-improvements)
 
 ## Install
 
-Requirements: Linux/macOS, Python 3.10+, [Ollama](https://ollama.com) running locally, ~10 GB free RAM for the vision model.
+Requirements: Linux or macOS, Python 3.10+, [Ollama](https://ollama.com) running locally, about 10 GB of free RAM for the vision model.
 
 ```bash
-# 1. Vision model (about 7.6 GB). Any Ollama vision model works, gemma4:12b gave the best results here.
+# 1. Vision model (about 8 GB). Any Ollama vision model works; gemma4:12b gave the best results here.
 ollama pull gemma4:12b
 
-# 2. Python packages (global, no venv)
+# 2. Python packages, installed globally (Debian/Ubuntu shown)
 sudo apt install -y git python3-pip python3-requests python3-pil python3-numpy python3-opencv
 pip install --user --break-system-packages pymupdf pikepdf rapidocr onnxruntime
 ```
 
 | Package | Used for |
 |---|---|
-| `pymupdf` | reading text/annotations/images with positions, rendering, inserting the invisible text layer |
+| `pymupdf` | reading text, annotations and images with their positions; rendering; inserting the text layer; building PDFs from screenshots |
 | `pikepdf` | reading the PDF's tag tree and writing `/Alt` text onto figures |
-| `rapidocr` + `onnxruntime` | fast CPU OCR of image contents (about 1-3 s per image) |
+| `rapidocr` + `onnxruntime` | fast CPU OCR (about 1-3 s per image) |
 | `requests` | talking to Ollama's local API |
 
-No GPU or CUDA is needed. (The DeepSeek-OCR / vLLM / CUDA instructions found online are for NVIDIA GPUs and are not used.)
+No GPU or CUDA is needed.
 
-## Making a PDF from screenshots (`images_to_pdf.py`)
+## Quick start
 
-```bash
-python3 images_to_pdf.py shots/ -o deck.pdf        # shots/ = folder of png/jpg/webp/... files
-```
-
-One image per page, in plain alphabetical filename order (so `10.png` sorts before `2.png`; zero-pad the names, or use timestamps as screenshot tools do). Pages are 16:9 (960 x 540 pt). Each image is scaled up or down, without stretching, to fit with the same minimum margin on every slide (`--margin`, percent of page height, default 4): the limiting side sits one margin from the edge and the other side is centred. Images are embedded as they are. Other options: `--width` (page width in points), `--force` (overwrite). Needs only `pymupdf`.
-
-## Usage
+**A normal slide PDF** (exported from PowerPoint, LaTeX, etc.):
 
 ```bash
-# one slide, to try it out
-python3 describe_pdf.py "deck.pdf" --pages 8
-
-# a range / list of slides
-python3 describe_pdf.py "deck.pdf" --pages 8-12,27
-
-# the whole deck
-python3 describe_pdf.py "deck.pdf" --vision-model gemma4:12b
-
-# OCR + text layer only, no model calls (fast; good for checking the OCR step)
-python3 describe_pdf.py "deck.pdf" --no-llm
+python3 describe_pdf.py deck.pdf --pages 8        # try one slide first
+python3 describe_pdf.py deck.pdf                  # the whole deck
 ```
+
+**A folder of slide screenshots:**
 
 ```bash
-# several PDFs queued in one command (done one after another; each gets its own <name>_out_<model> folder)
-python3 describe_pdf.py "a.pdf" "b.pdf" "c.pdf" --skip-decorative
+python3 images_to_pdf.py shots/ -o deck.pdf       # 1. one 16:9 page per image
+python3 describe_pdf.py deck.pdf --screenshots    # 2. OCR + descriptions
 ```
 
-With several PDFs, `--pages` applies to all of them and `--outdir` is not allowed. A missing file or a PDF that fails is skipped and the queue goes on; Ctrl-C saves the current PDF and stops the queue. A summary of each PDF's status is printed at the end.
+More examples:
 
-For long runs: `nohup python3 describe_pdf.py "deck.pdf" > run.log 2>&1 &` then `tail -f run.log`.
-Model answers are cached, so if a run is interrupted, re-running the same command resumes where it stopped.
+```bash
+python3 describe_pdf.py deck.pdf --pages 8-12,27              # a range / list of slides
+python3 describe_pdf.py deck.pdf --no-llm                     # OCR + text layer only, no model calls (fast)
+python3 describe_pdf.py a.pdf b.pdf c.pdf --skip-decorative   # several PDFs, one after another
+nohup python3 describe_pdf.py deck.pdf > run.log 2>&1 &       # long run in the background; watch with tail -f run.log
+```
 
-### Options
+With several PDFs, `--pages` applies to all of them and `--outdir` is not allowed. A missing file or a PDF that fails is skipped and the queue goes on; a summary of each PDF's status is printed at the end.
+
+### Making a PDF from screenshots (`images_to_pdf.py`)
+
+- One image per page (png, jpg, webp, bmp, tiff, gif), in **plain alphabetical filename order**: `10.png` sorts before `2.png`, so zero-pad the names (`01.png`, `02.png`) or keep the timestamps screenshot tools use.
+- Pages are 16:9, 960 x 540 pt by default (`--width` changes it).
+- Each image is scaled up or down, never stretched, so that **the minimum margin is the same on every slide** (`--margin`, percent of the page height, default 4). The limiting side sits one margin from the page edge and the other side is centred, so a square image gets wider gaps left and right.
+- Images are embedded as they are (no recompression). Output defaults to `<folder>.pdf`; `--force` overwrites.
+
+## Options
+
+`describe_pdf.py`:
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--pages` | all | 1-based, e.g. `8`, `1-4,7` |
 | `--vision-model` | `gemma4:12b` | any Ollama vision model |
-| `--no-llm` | off | OCR + text layer only |
-| `--keep-repeated` | off | keep repeated logos and footer text (see below) |
-| `--screenshots` | off | every page is a screenshot of a slide: one whole-slide scan per slide, OCR text ordered in code (see [Screenshots mode](#screenshots-mode---screenshots)) |
+| `--screenshots` | off | every page is a screenshot of a slide; see [Screenshots mode](#screenshots-mode---screenshots) |
+| `--no-llm` | off | OCR + text layer only, no model calls |
+| `--full-scan` | off | also run the whole-slide scan on every slide that has an image (diagrams and fragmented-text slides are scanned anyway) |
+| `--skip-decorative` | off | in a tagged PDF, ignore images that are not `/Figure`-tagged (watermarks, backgrounds) |
+| `--keep-repeated` | off | keep logos and footer text that repeat on many slides (normally left out, see below) |
 | `--ocr-min-score` | 0.7 | OCR lines below this confidence are dropped |
+| `--ocr-angles` | `45,-45,90,-90` | extra OCR passes on rotated copies of each image, for angled or vertical text; `none` to disable (about 5 s per image) |
 | `--min-image-pt` | 40 | ignore images smaller than this (PDF points) |
-| `--full-scan` | off | also run the whole-slide scan on every slide that has an image (shape-drawn diagrams and fragmented-text slides are scanned anyway) |
-| `--ocr-angles` | `45,-45,90,-90` | extra OCR passes on rotated copies of each image, for angled/vertical text; `none` to disable (about 5 s extra per image) |
-| `--skip-decorative` | off | in a tagged PDF, ignore images that are not `/Figure`-tagged (watermarks, backgrounds). By default they are described too |
 | `--no-text-layer` / `--no-alt` | off | skip that output |
 | `--force` | off | ignore cached model answers |
-| `--outdir` | `<pdf>_out_<model>` | output folder |
+| `--outdir` | `<pdf>_out_<model>` | output folder (single PDF only) |
 
-The program's structure and every option are drawn in [FLOWCHART.md](FLOWCHART.md) (Mermaid). It is kept up to date with each change to the scripts.
+`images_to_pdf.py`: `-o/--output`, `--margin` (4), `--width` (960), `--force`.
+`clean_summary.py`: `--pages`, `--model` (`gemma4:e4b`), `--force`.
 
-## Screenshots mode (`--screenshots`)
-
-For PDFs whose pages are only a screenshot of a slide (made with `images_to_pdf.py`): no native text, no tags, so all text comes from OCR. Everything above still applies; what changes:
-
-```bash
-python3 describe_pdf.py deck.pdf --screenshots
-```
-
-1. **One whole-slide scan per slide**, always (a page with no image is skipped). No per-image calls and no routing by diagrams, notes or fragmented text.
-2. **Screenshot prompt.** The model is told the page is a screenshot, that every text item is an OCR line (`O1`, `O2`...) that may be misread, split, merged or noise, that the picture wins when they disagree, and that the ids are already in reading order. It answers only `DESCRIPTION` (ids in it become text) and `TITLE` (an id). It is **not asked to order the text** (that did not work well).
-3. **Reading order in code.** OCR lines are merged into blocks (lines stacked with a small gap and aligned or overlapping in x, or fragments on one row; different box heights never merge, so a title stays apart from the body; angled lines stand alone). The blocks are ordered by recursive XY-cut: split at the widest empty gutter, horizontal (bands, top to bottom) or vertical (columns, left to right), and recurse. Each block is one group in the report's text list; ids are numbered in this order. Nothing can be left out by the model, since the text list comes from the OCR. Constants `BLOCK_*` at the top of `describe_pdf.py`.
-4. **Title.** The model's `TITLE` id; if it gives none (or with `--no-llm`) the tallest line in the top 30% of the page, at most 12 words and at least 5% taller than the typical line.
-5. OCR runs on a larger render (`OCR_PX`, 2000 px) than the default.
-
-### Possible improvements (found by reading the first decks' reports)
-
-Prompt changes (small):
-- **Doubled quotes in descriptions.** Ids in the description are replaced by their text, so when the model writes `the legend T3 identifies "aggressor row"` the report says `the legend "aggressor row" identifies as the "aggressor row"`. Tell the model to use an id only instead of retyping text, never next to the text itself (or only replace an id when it is not already followed by its quoted text).
-- **Filler openings** ("This is a title slide...", "The slide is a technical presentation slide about..."), and slides whose description just narrates the layout ("a text block on the left, three boxes on the right"). Ask for the content and the relations between parts only, and for one sentence when the slide is only text.
-- **Multi-line titles.** Only the one id the model names leaves the text list, so a title wrapped over two lines (`GPUHammer: Rowhammer` / `Attacks on GPU Memories are Practical`) leaves its second line in the text. Allow several ids in `TITLE`, or treat every line in the title's block as the title.
-- Ask the model to say when an OCR line is clearly misread and what it should be (names such as "luhasz" for "Lukas" were kept as OCR returned them), without changing the text list.
-
-Code (larger):
-- Paragraphs: wrapped lines of one paragraph are separate bullets; joining the lines of a block that has no bullet marker would read better.
-- Stat boxes and labels (`110/129` ... `DDR3 modules with errors`) can end up in different groups when a text block sits between them in the XY-cut; tables are read column by column.
-- OCR drops some characters (a `/` between words became a space); a second OCR pass or a model-checked correction could help.
-
-## Repeated logos and footers
-
-A logo that repeats on the slides (the same image at the same spot in a corner, on 3 or more pages of the PDF, found from the whole document even when you only run a few pages) is treated as decorative: no description, no OCR, nothing in the report. The same picture at another size (for example a bigger copy on the title slide) is dropped too, and the whole-slide scan prompt tells the model to ignore any logo in a top corner. Text that repeats in the bottom 12% of the slides (course name, term, slide number; compared with digits ignored, on 3 or more pages) is left out of the report the same way. `--keep-repeated` turns both off.
+Tuning constants (description lengths, OCR render size, block-merging thresholds, logo/footer detection) are at the top of `describe_pdf.py`.
 
 ## Output
 
@@ -122,48 +115,100 @@ In `<pdf-stem>_out_<model>/` (one folder per model, so runs can be compared):
 | File | Contents |
 |---|---|
 | `<stem>_scanned.pdf` | the new PDF: invisible OCR text + `/Alt` descriptions on figures |
-| `<stem>.description.md` | per-slide report: short descriptions, Firefox annotations, new OCR text |
+| `<stem>.description.md` | per-slide report: title, descriptions, text in reading order, reader's notes |
 | `<stem>.json` | all of the above with bounding boxes (PDF points, origin top-left) |
 | `pages/`, `images/`, `raw/` | slide renders, image crops, raw model answers (look here if something seems off) |
 | `cache.json` | cached model calls |
+| `progress_<timestamp>.txt` | run status and the list of finished slides |
 
 ## How it works
 
-1. **Read the PDF (no model).** Native text blocks and lines with bounding boxes; annotations (the text boxes added in the Firefox PDF editor are stored as `FreeText` annotations with an exact box and text); embedded images with their position on the slide. Each embedded image is rendered to a PNG crop.
-2. **Decorative images (only with `--skip-decorative`).** In a tagged PDF, images that are not inside a `/Figure` tag (box fills, backgrounds, inline images) are treated as decorative and are not described.
-3. **OCR each image** (also on copies rotated by `--ocr-angles`, to catch angled and vertical text) with RapidOCR, which returns text lines with boxes. A line is dropped as a duplicate if it overlaps text that is already selectable in the PDF at the same place and the words match (small OCR misreads are tolerated). Low-confidence lines are skipped. What remains is the "new" image text.
-4. **Describe with the vision model** (thinking off, one request at a time, only one model resident in Ollama). By real images per slide: **1-2** a longer description per image (up to ~2000 bytes), plus a whole-slide scan when there are 2; **3+** a whole-slide scan only; a lone image under half the slide in width and height also gets the scan; **0** nothing, unless the text is fragmented (more than 5 lines of 10 characters or fewer), the slide has at least 4 drawn lines/curves/boxes (a diagram; a page-sized background box does not count), or you added notes with Firefox/PDF text boxes (where a note sits matters). `--full-scan` additionally scans every slide that has an image. Slides that are not scanned get a title from the code instead: the first text block, if it is at most 12 words, starts in the top 30% of the page and is set at least 15% larger than the body text; it goes into the heading and leaves the text list. The scan sees the slide picture (images boxed and labelled I1, I2...) and every piece of text as an id'd item: `T` PDF text, `A` a reader's note (a T item the editor duplicated as a note is tagged READER'S NOTE; notes are shown as bold "Added text"), `O` OCR line, each with position, size and unusual colour/angle (numbered flow-chart steps are joined with their labels in code first). On a text-only slide (no images, no diagram) the description is limited to two sentences, so it does not restate the text. On slides whose images were already described, the scan is given those descriptions with their positions and told not to repeat them (it may cite I1/I2). The model answers in plain text (no JSON): a `DESCRIPTION` (up to ~2500 bytes, specific about charts and diagrams; it may point at items by id) a `TITLE` (the id of the title text; it becomes the heading `## Slide N - title` and leaves the text list) and an `ORDER` section listing the ids in reading order, ids that belong together on one line and a blank line between groups. The script turns the ids back into text, so the model never retypes it, which keeps its output short and fast; any id it leaves out is listed at the end under "Not placed by the model" so you can check that no text is lost. Slides with under 100 characters of text also get the previous/next slide's text as "context only". The limits are constants at the top of `describe_pdf.py`.
+The default pipeline, for normal slide PDFs:
 
-5. **Write outputs.** Text boxes added in the Firefox editor exist only as annotations, which viewers don't search, so their text is also inserted as invisible page text at their exact line positions (Ctrl-F finds them). Invisible text (render mode 3) is inserted at each new OCR line's box, sized so selection boxes match the image text. `/Alt` is written onto the matching `/Figure` tags (images are matched to tags through the page's marked-content IDs). For 3+ image slides the whole-slide description goes on the page's first `/Figure` tag.
+1. **Read the PDF (no model).** Native text blocks and lines with bounding boxes; annotations (text boxes added in the Firefox PDF editor are `FreeText` annotations); embedded images with their position. Each image is rendered to a PNG crop.
+2. **Drop repeated logos and footers.** A logo that repeats on 3+ pages at the same corner spot (found from the whole document, even when you run only a few pages) is decorative: no description, no OCR, nothing in the report. The same picture at another size is dropped too. Text that repeats in the bottom 12% of 3+ slides (course name, term, slide number; digits ignored) is left out the same way. `--keep-repeated` turns both off. With `--skip-decorative`, images not inside a `/Figure` tag are also dropped.
+3. **OCR each image** with RapidOCR (plus rotated copies, `--ocr-angles`, for angled and vertical text). A line that overlaps the same words already selectable in the PDF is a duplicate; low-confidence lines are skipped. What remains is the "new" image text.
+4. **Describe with the vision model** (thinking off, one request at a time, only one model loaded in Ollama). Routing by the number of real images on the slide:
+   - **1-2 images:** a longer description per image (up to ~2000 bytes), plus a whole-slide scan when there are 2.
+   - **3+ images**, or a lone image under half the slide in width and height: one whole-slide scan.
+   - **No images:** skipped, unless the text is fragmented (more than 5 lines of 10 characters or fewer), the slide has 4+ drawn lines/curves/boxes (a diagram), or it has reader's notes (Firefox text boxes). Then a whole-slide scan.
+   - `--full-scan` scans every slide that has an image.
 
-## Cleaning up a finished report (`clean_summary.py`)
+   The **whole-slide scan** sees the slide picture (images boxed and labelled I1, I2...) and every piece of text as an id'd item: `T` PDF text, `A` a reader's note, `O` an OCR line, each with position, size and unusual colour or angle. Numbered flow-chart steps are joined with their labels in code first. The model answers in plain text: a `DESCRIPTION` (up to ~2500 bytes; two sentences on a text-only slide; may point at items by id), a `TITLE` id, and an `ORDER` listing the ids in reading order. The script turns ids back into text, so the model never retypes it, and any id it leaves out is listed under "Not placed by the model" so no text is lost. When images were already described, the scan is told not to repeat them. Slides with under 100 characters of text also get the neighbouring slides' text as "context only".
 
-Second pass over a `.description.md`. Run `python3 clean_summary.py "<out dir>/<name>.description.md" [--pages 14,23] [--model gemma4:e4b]`. Slides without a slide description are skipped. For each other slide the model sees the slide description, the image descriptions and every text line with an id (`T1`, `T2`...) and answers in plain text: `REMOVE` (ids of text lines already nearly verbatim in the slide description), `SLASHES` (ids, `S` for the description, whose ` / ` are only line breaks, to become spaces) `TITLE` (the id of the line that is the slide's title, usually `T1`, or `none`; the heading then becomes `## Slide 30 - <title>`), and, if the slide has image descriptions, `NEW DESCRIPTION` (the slide description rewritten without what the image descriptions already say; `none` leaves it alone, and a rewrite that is not shorter or adds new words is rejected). The first text line is never removed from the Text list. It writes `<name>.cleaned.md` and `<name>.cleaned.removed.txt` (everything removed or replaced, for checking) next to the input; the input is not modified. The output is rewritten after every slide, so Ctrl-C is safe.
+   Slides that are not scanned get a title from code: the first text block, if it is at most 12 words, starts in the top 30% of the page and is at least 15% larger than the body text.
+5. **Write outputs.** Invisible text (render mode 3) goes at each new OCR line's box, sized so selection matches the image text. Firefox text boxes exist only as annotations, which viewers don't search, so their text is inserted as invisible page text too. `/Alt` is written onto the matching `/Figure` tags (matched through the page's marked-content IDs); for slides with 3+ images the whole-slide description goes on the page's first `/Figure`.
 
-## Failures
+## Screenshots mode (`--screenshots`)
 
-A failed model call is retried once; if it fails again the slide is skipped, the run continues, and the progress file lists it under `slides FAILED` (re-run the same command to retry just those, as the rest comes from the cache). A failed supplementary whole-slide scan (after per-image calls) only skips the scan.
+For PDFs whose pages are only a screenshot of a slide (for example made with `images_to_pdf.py`). There is no native text and no tag tree, so all text comes from OCR. Steps 1-3 and 5 above still apply; what changes:
 
-## Interrupting (Ctrl-C) and progress
+1. **One whole-slide scan per slide**, always (a page with no image is skipped). No per-image calls and no routing.
+2. **Screenshot prompt.** The model is told the page is a screenshot, that every text item is an OCR line (`O1`, `O2`...) that may be misread, split, merged or noise, that the picture wins when they disagree, and that the ids are already in reading order. It answers only `DESCRIPTION` and `TITLE`. It is **not asked to order the text**, which did not work well.
+3. **Reading order in code.** OCR lines are merged into blocks: lines stacked with a small gap and aligned or overlapping in x, or fragments on one row. Lines of different heights never merge, so a title stays apart from the body, and angled lines stand alone. The blocks are then ordered by recursive XY-cut: split at the widest empty gutter, horizontal (bands, top to bottom) or vertical (columns, left to right), and recurse. Each block is one group in the report; the ids are numbered in this order. Since the text list comes straight from the OCR, nothing can be left out by the model.
+4. **Title.** The model's `TITLE` id; if it gives none (or with `--no-llm`), the tallest line in the top 30% of the page, at most 12 words and at least 5% taller than the typical line.
+5. OCR runs on a larger render (`OCR_PX`, 2000 px).
 
-After every slide that has images, all outputs (`_scanned.pdf`, `.description.md`, `.json`) are rewritten from the slides finished so far, each via a temp file and an atomic rename, so they are never half-written. The `_scanned.pdf` is the original plus the finished slides only. Ctrl-C finishes the save, unloads the model and exits cleanly.
+## Cleaning up a report (`clean_summary.py`)
 
-Each run also writes `progress_<start timestamp>.txt` in the output folder: status (`running` / `completed` / `interrupted` / `failed`) and the list of completed slides. Re-running the same command resumes quickly from the model cache. Slides finished by an earlier run in the same output folder stay in the outputs until the new run redoes them, so an interrupted re-run (or a `--pages 8` run) never shrinks a complete result; the progress file lists them under "kept from an earlier run". If a run finishes no slide, the outputs are left untouched.
+An optional second pass over a finished `.description.md`:
+
+```bash
+python3 clean_summary.py "<out dir>/<name>.description.md" [--pages 14,23] [--model gemma4:e4b]
+```
+
+Slides without a slide description are copied unchanged. For the others the model sees the slide description, the image descriptions and every text line with an id (`T1`, `T2`...) and answers:
+
+- `REMOVE`: ids of text lines already nearly verbatim in the description (the first line is never removed);
+- `SLASHES`: ids (`S` for the description) whose ` / ` are only line breaks and become spaces;
+- `TITLE`: the id of the slide's title, or `none`; the heading becomes `## Slide N - <title>`;
+- `NEW DESCRIPTION` (only when the slide has image descriptions): the slide description without what the image descriptions already say. A rewrite that is not shorter or adds new words is rejected.
+
+It writes `<name>.cleaned.md` and `<name>.cleaned.removed.txt` (everything removed or replaced, for checking) next to the input, which is not modified. The output is rewritten after every slide, so Ctrl-C is safe.
+
+## Long runs, interruptions and failures
+
+- **Resuming.** Model answers are cached, so re-running the same command after an interruption resumes where it stopped.
+- **Checkpoints.** After every slide with images, all outputs are rewritten from the slides finished so far, each via a temp file and an atomic rename, so they are never half-written. Ctrl-C finishes the save, unloads the model and exits (in a queue, it stops the queue).
+- **Progress file.** Each run writes `progress_<start timestamp>.txt`: status (`running` / `completed` / `interrupted` / `failed`) and the slides completed. Slides from an earlier run in the same folder stay in the outputs until the new run redoes them, so a re-run of a few pages never shrinks a complete result. If a run finishes no slide, the outputs are left untouched.
+- **Failures.** A failed model call is retried once; if it fails again the slide is skipped, the run goes on, and the progress file lists it under `slides FAILED` (re-run the same command to retry just those). A failed supplementary whole-slide scan only skips the scan.
 
 ## Notes and limitations
 
-- **Speed.** On CPU only (i7-13700H, no discrete GPU) the vision model takes roughly 30 s per image call; descriptions are now short, so calls are much faster. A 57-slide deck planned about 46 model calls. OCR is a few seconds per image.
-- **Model choice.** `gemma4:12b` was faster and gave better descriptions than `qwen3-vl:8b` here. Qwen3-VL returns its answer in Ollama's `thinking` field with `response` empty; the script handles that, so other models can be tried with `--vision-model`. DeepSeek-OCR added little over RapidOCR for this content and was dropped.
-- **Text layer.** The inserted text is not part of the PDF's tag tree, and only Latin-1 characters are inserted (other scripts, e.g. Chinese printed on a chip photo, appear in the report only). Check selection alignment in your viewer.
-- **Firefox edits** sometimes also exist as native text at the same spot; the report marks such an annotation as a duplicate of the native block.
-- **Descriptions are model output** and can be wrong (especially exact numbers or small labels). Review before relying on them.
-- Only text inside **embedded images** is OCR'd; text that is already real text in the PDF is used as is.
-- Rotated pages are skipped for the text layer.
+- **Speed.** On CPU only (i7-13700H, no discrete GPU), a model call takes roughly 30 s-2 min depending on the prompt; OCR takes a few seconds per image. A 57-slide deck needed about 46 model calls.
+- **Model choice.** `gemma4:12b` was faster and gave better descriptions than `qwen3-vl:8b`. Qwen3-VL returns its answer in Ollama's `thinking` field; the script handles that, so other models can be tried with `--vision-model`. DeepSeek-OCR added little over RapidOCR for this content.
+- **Descriptions are model output** and can be wrong, especially exact numbers and small labels. Review before relying on them.
+- **Text layer.** The inserted text is not part of the PDF's tag tree, and only Latin-1 characters are inserted (other scripts appear in the report only). Rotated pages are skipped. Check selection alignment in your viewer.
+- Only text inside **images** is OCR'd; real text in the PDF is used as is.
+- **Firefox edits** sometimes also exist as native text at the same spot; the report marks such an annotation as a duplicate.
+- **Alt text** needs a tagged PDF; untagged PDFs (including screenshot PDFs) still get the text layer and the report.
 
 ## Troubleshooting
 
-- `Model '...' not found` - run `ollama pull <model>` / check `ollama list`.
-- `Another run is using this output dir` - a previous run is still going (or use a different `--outdir`).
-- Out of memory in Ollama - lower `NUM_CTX` at the top of `describe_pdf.py`.
-- JSON parse warnings - the raw answer is in `raw/`; rerun with `--force`.
-- Alt text count looks low - the log line `alt text: ...` says how many figures were filled; untagged PDFs get no alt text (the text layer and report still work).
+- `Model '...' not found`: run `ollama pull <model>` and check `ollama list`.
+- `could not connect to ollama server`: start it with `ollama serve` (or the system service).
+- `Another run is using this output dir`: a previous run is still going, or use a different `--outdir`.
+- Out of memory in Ollama: lower `NUM_CTX` at the top of `describe_pdf.py`.
+- Parse warnings: the raw answer is in `raw/`; re-run with `--force`.
+- Alt text count looks low: the log line `alt text: ...` says how many figures were filled; untagged PDFs get none.
+
+## Possible improvements
+
+Found by reading the first screenshot decks' reports.
+
+Prompt changes (small):
+
+- **Doubled quotes in descriptions.** Ids in the description are replaced by their text, so when the model writes both the id and the text the report says `the legend "aggressor row" identifies as the "aggressor row"`. Tell the model to use an id *instead of* retyping text, or only replace an id when it is not already followed by its text.
+- **Filler openings** ("This is a title slide...", "The slide is a technical presentation slide about...") and descriptions that only narrate the layout. Ask for the content and the relations between parts, and one sentence when the slide is only text.
+- **Multi-line titles.** Only the one id the model names leaves the text list, so a title wrapped over two lines leaves its second line in the text. Allow several ids in `TITLE`, or treat every line in the title's block as the title.
+- **OCR misreads.** Ask the model to point out lines that are clearly misread (such as names) and what they should be, without changing the text list.
+
+Code (larger):
+
+- Wrapped lines of one paragraph are separate bullets; joining the lines of a block that has no bullet marker would read better.
+- Stat boxes and their labels can end up in different groups when a text block sits between them in the XY-cut, and tables are read column by column.
+- OCR drops some characters (a `/` between words became a space); a second OCR pass or a model-checked correction could help.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
