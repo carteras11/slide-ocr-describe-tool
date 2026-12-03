@@ -9,6 +9,10 @@ Make slide PDFs **searchable and accessible**, entirely on your own machine (no 
 
 The original PDF is never modified. Results go in a new `<name>_scanned.pdf` next to the report.
 
+**Why.** The main goal is to turn slide decks into **text that a larger LLM (Claude, ChatGPT, ...) can read cheaply**. Sending slides to a big model as images uses a lot of usage per page; doing the image work once, locally, with a small vision model and OCR leaves a compact Markdown report that carries the same information as plain text. The searchable, accessible PDF is a useful side effect.
+
+> **Status:** this works, but the code has grown by adding features one at a time and is fairly bloated (two modes, many heuristics, some overlapping options). It will be simplified and refined at some point.
+
 ![Program flowchart](docs/flowchart.png)
 
 (The diagram's source is [FLOWCHART.md](FLOWCHART.md), which GitHub also renders.)
@@ -175,8 +179,8 @@ It writes `<name>.cleaned.md` and `<name>.cleaned.removed.txt` (everything remov
 
 ## Notes and limitations
 
-- **Speed.** On CPU only (i7-13700H, no discrete GPU), a model call takes roughly 30 s-2 min depending on the prompt; OCR takes a few seconds per image. A 57-slide deck needed about 46 model calls.
-- **Model choice.** `gemma4:12b` was faster and gave better descriptions than `qwen3-vl:8b`. Qwen3-VL returns its answer in Ollama's `thinking` field; the script handles that, so other models can be tried with `--vision-model`. DeepSeek-OCR added little over RapidOCR for this content.
+- **Speed.** Measured on an AMD Ryzen 7 5825U laptop (8 cores / 16 threads, integrated Radeon graphics, no discrete GPU; Ollama runs on the CPU). On 12 screenshot decks (165 slides, one model call each), a whole-slide call took about 90 s (median; 60 s to 5 min), and OCR about 9 s per slide, so roughly 1.5-2 minutes per slide: 165 slides took about 5 hours. Run long jobs in the background (see [Quick start](#quick-start)).
+- **Model choice.** Several local vision models were tried through Ollama: `gemma4:e4b` (smaller Gemma 4), `qwen3-vl:8b`, DeepSeek-OCR, Mistral 3 8B and `gemma4:12b`. **`gemma4:12b` worked best overall** (the most accurate descriptions of charts and diagrams, and it follows the plain-text answer format well) and was also reasonably fast, so it is the default. The smaller E4B is faster but less accurate, and is still the default for the lighter `clean_summary.py` pass. DeepSeek-OCR added little over RapidOCR for this content. Qwen3-VL returns its answer in Ollama's `thinking` field; the script handles that, so other models can still be tried with `--vision-model`.
 - **Descriptions are model output** and can be wrong, especially exact numbers and small labels. Review before relying on them.
 - **Text layer.** The inserted text is not part of the PDF's tag tree, and only Latin-1 characters are inserted (other scripts appear in the report only). Rotated pages are skipped. Check selection alignment in your viewer.
 - Only text inside **images** is OCR'd; real text in the PDF is used as is.
